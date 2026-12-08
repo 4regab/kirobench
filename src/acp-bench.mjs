@@ -16,7 +16,7 @@
  *   tokens estimated from the streamed text (chars ÷ 4)
  *   credits/cost from Kiro's metadata notice; cost = credits x $0.02
  *
- * --model ID switches the session to that model (ACP session/set_model). The
+ * --model ID switches the session to that model (ACP session/set_config_option). The
  * run then checks Kiro's own session file to prove the model really changed,
  * and writes no row until it has. --warmup N runs N extra turns first and does
  * not record them (the first request is often slower than the rest).
@@ -27,7 +27,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { computeStat, charsToTokens, appendStat, renderTable, readStats, fmtMs, fmtTps, fmtCost } from "./speed-core.mjs";
@@ -53,13 +53,17 @@ function fail(message) {
   process.exit(1);
 }
 
-/** Models that Kiro's own session file says were used (empty until Kiro writes it). */
+/** Models that Kiro's own session files say were used (empty until Kiro writes them). */
 function sessionFileModels(sessionId) {
   try {
-    const file = join(homedir(), ".kiro", "sessions", "cli", sessionId + ".json");
-    const s = JSON.parse(readFileSync(file, "utf8")).session_state ?? {};
-    const lastTurn = (s.conversation_metadata?.user_turn_metadatas ?? []).at(-1);
-    return [lastTurn?.model, s.conversation_metadata?.last_context_usage?.model_id, s.rts_model_state?.model_info?.model_id].filter(Boolean);
+    // Kiro 3.8+ stores ~/.kiro/sessions/<workspace hash>/<sessionId>/{session.json,messages.jsonl}.
+    const root = join(homedir(), ".kiro", "sessions");
+    const dir = readdirSync(root).map((h) => join(root, h, sessionId)).find((p) => existsSync(join(p, "session.json")));
+    if (!dir) return [];
+    const s = JSON.parse(readFileSync(join(dir, "session.json"), "utf8"));
+    // The turn's own "The current model is X." note is the proof the prompt ran on that model.
+    const notes = [...readFileSync(join(dir, "messages.jsonl"), "utf8").matchAll(/The current model is ([^\s\\]+?)\.\\n/g)];
+    return [s.modelId, s.contextSnapshotModelDisplay?.modelId, notes.at(-1)?.[1]].filter(Boolean);
   } catch {
     return [];
   }
@@ -122,7 +126,14 @@ function onMessage(m) {
       turn.first ??= performance.now();
       turn.chars += update.content.text.length;
     }
-    if (turn && m.method === "_kiro.dev/metadata") {
+    // Kiro 3.8+: the turn's credits arrive live as a session_info_update with kind "turn_completion".
+    const kiro = update?._meta?.kiro;
+    if (turn && kind === "session_info_update" && kiro?.kind === "turn_completion") {
+      turn.credits = (kiro.promptTurnSummaries ?? []).reduce((sum, u) => sum + (Number(u.usage) || 0), 0);
+      turn.live = true;
+    }
+    // Older Kiro: meteringUsage in the metadata notice (used only when no live value came).
+    if (turn && !turn.live && m.method === "_kiro.dev/metadata") {
       const usage = m.params?.meteringUsage ?? m.params?.update?.meteringUsage ?? [];
       turn.credits = usage.reduce((sum, u) => sum + (Number(u.value) || 0), 0);
     }
@@ -158,19 +169,20 @@ try {
   });
   const session = await request("session/new", { cwd: process.cwd(), mcpServers: [] });
   const sessionId = session.sessionId;
+  // Kiro CLI 3.8+ lists models in configOptions; older versions use session.models.
+  const modelOpt = session.configOptions?.find((o) => o.id === "model" || o.category === "model");
+  const ids = modelOpt ? (modelOpt.options ?? []).map((o) => o.value) : (session.models?.availableModels ?? []).map((m) => m.modelId);
   if (wantListModels) {
-    const ids = (session.models?.availableModels ?? []).map((m) => m.modelId);
     console.log(ids.length ? ids.join("\n") : "(no models reported)");
     child.stdin.end();
     child.kill();
     process.exit(0);
   }
-  let model = session.models?.currentModelId || "";
+  let model = (modelOpt ? modelOpt.currentValue : session.models?.currentModelId) || "";
   if (wantModel) {
     // Stop early, before any prompt, when the model does not exist.
-    const ids = (session.models?.availableModels ?? []).map((m) => m.modelId);
     if (!ids.includes(wantModel)) throw new Error(`unknown model "${wantModel}". Available: ${ids.join(", ")}`);
-    if (model !== wantModel) await request("session/set_model", { sessionId, modelId: wantModel });
+    if (model !== wantModel) await request("session/set_config_option", { sessionId, configId: "model", value: wantModel });
     model = wantModel; // proven after the first turn, before any row is written
   }
   console.log(`session ${sessionId} · model ${model || "?"}`);
